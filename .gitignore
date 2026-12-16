@@ -1,0 +1,13 @@
+# Build output
+/bin/
+*.test
+*.out
+coverage.*
+
+# Server data written by local runs
+/data/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
