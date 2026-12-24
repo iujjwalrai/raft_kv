@@ -65,7 +65,7 @@ type Node struct {
 	votes map[NodeID]bool // who voted for this node in the current term
 	msgs  []Message       // messages waiting to go out in the next Output
 
-	elapsed int // ticks since the election timer was last reset
+	elapsed int // ticks since the timer was reset, or since a leader's last heartbeat
 	timeout int // ticks to wait before starting an election
 }
 
@@ -83,11 +83,12 @@ func NewNode(cfg Config) (*Node, error) {
 // Tick tells the node that one unit of time has passed.
 func (n *Node) Tick() Output {
 	before := n.state
-	if n.role != Leader {
-		n.elapsed++
-		if n.elapsed >= n.timeout {
-			n.startElection()
-		}
+	n.elapsed++
+	switch {
+	case n.role == Leader && n.elapsed >= n.cfg.HeartbeatTicks:
+		n.sendHeartbeats()
+	case n.role != Leader && n.elapsed >= n.timeout:
+		n.startElection()
 	}
 	return n.output(before)
 }
@@ -103,6 +104,8 @@ func (n *Node) Step(m Message) Output {
 		n.handleVoteRequest(m)
 	case VoteResponse:
 		n.handleVoteResponse(m)
+	case AppendRequest:
+		n.handleAppendRequest(m)
 	}
 	return n.output(before)
 }
@@ -153,6 +156,26 @@ func (n *Node) handleVoteResponse(m Message) {
 	}
 }
 
+// handleAppendRequest accepts the sender as leader of the current term. An old
+// leader is refused, and learns the newer term from the reply.
+func (n *Node) handleAppendRequest(m Message) {
+	if m.Term < n.state.Term {
+		n.send(Message{Type: AppendResponse, To: m.From, Reject: true})
+		return
+	}
+	if n.role == Leader {
+		return // a term has only one leader, so this cannot be a real request
+	}
+	n.role = Follower
+	n.resetTimer()
+}
+
+// sendHeartbeats tells every other node that this leader is alive.
+func (n *Node) sendHeartbeats() {
+	n.elapsed = 0
+	n.sendToOthers(Message{Type: AppendRequest})
+}
+
 func (n *Node) hasMajority() bool {
 	return len(n.votes) > len(n.cfg.Peers)/2
 }
@@ -172,8 +195,10 @@ func (n *Node) becomeCandidate() {
 	n.resetTimer()
 }
 
+// becomeLeader sends heartbeats at once, so that others stop their elections.
 func (n *Node) becomeLeader() {
 	n.role = Leader
+	n.sendHeartbeats()
 }
 
 // send queues a message, filling in the sender and its term.
