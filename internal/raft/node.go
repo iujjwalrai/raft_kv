@@ -57,7 +57,8 @@ type Output struct {
 	// Entries[0].Index onwards.
 	Entries []Entry
 
-	Messages []Message // send these, but only after the saves above are done
+	Messages  []Message // send these, but only after the saves above are done
+	Committed []Entry   // apply these to the key-value data, in this order
 }
 
 // Node is one server's raft state. It is not safe for concurrent use.
@@ -66,6 +67,8 @@ type Node struct {
 	role  Role
 	state HardState
 	log   *raftLog
+
+	applied uint64 // highest index already handed over in Output.Committed
 
 	votes map[NodeID]bool // who voted for this node in the current term
 
@@ -186,6 +189,8 @@ func (n *Node) handleAppendRequest(m Message) {
 	}
 	n.newEntries = append(n.newEntries, n.log.merge(m.Entries)...)
 	matched := m.LogIndex + uint64(len(m.Entries))
+	// Entries after matched may still differ from the leader's, so stop there.
+	n.log.commitTo(min(m.Commit, matched))
 	n.send(Message{Type: AppendResponse, To: m.From, LogIndex: matched})
 }
 
@@ -248,6 +253,10 @@ func (n *Node) output(before HardState) Output {
 	if n.state != before {
 		state := n.state
 		out.HardState = &state
+	}
+	if count := n.log.committed - n.applied; count > 0 {
+		out.Committed = n.log.entriesFrom(n.applied + 1)[:count]
+		n.applied = n.log.committed
 	}
 	return out
 }

@@ -65,3 +65,43 @@ func TestFollowerAppend(t *testing.T) {
 		})
 	}
 }
+
+func TestFollowerCommit(t *testing.T) {
+	tests := []struct {
+		name   string
+		in     Message
+		commit uint64
+		want   uint64
+	}{
+		{"commits what the leader committed", appendFrom2(3, 2), 2, 2},
+		{"new entry can be committed at once", appendFrom2(3, 2, 3), 4, 4},
+		{"leader is ahead of what it sent", appendFrom2(3, 2), 9, 3},
+		{"entries not checked yet are not committed", appendFrom2(1, 1), 3, 1},
+		{"refused request commits nothing", appendFrom2(3, 3), 3, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newTestFollower(t, 1, 1, 2)
+			tc.in.Commit = tc.commit
+			out := n.Step(tc.in)
+			if n.log.committed != tc.want || uint64(len(out.Committed)) != tc.want {
+				t.Errorf("committed = %d, to apply = %v; want %d", n.log.committed, out.Committed, tc.want)
+			}
+		})
+	}
+}
+
+func TestCommittedEntriesAreHandedOverOnce(t *testing.T) {
+	n := newTestFollower(t, 1, 1, 2)
+	var got []uint64
+	for _, commit := range []uint64{1, 1, 3} {
+		m := appendFrom2(3, 2)
+		m.Commit = commit
+		for _, e := range n.Step(m).Committed {
+			got = append(got, e.Index)
+		}
+	}
+	if want := []uint64{1, 2, 3}; !slices.Equal(got, want) {
+		t.Errorf("applied indexes = %v, want %v", got, want)
+	}
+}
