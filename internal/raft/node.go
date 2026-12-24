@@ -52,7 +52,13 @@ func (c Config) validate() error {
 // Output is the work the caller must do after a Tick or Step.
 type Output struct {
 	HardState *HardState // save this to disk; nil if nothing changed
-	Messages  []Message  // send these, but only after HardState is saved
+
+	// Entries must be saved to disk too. They replace any saved entries from
+	// Entries[0].Index onwards.
+	Entries []Entry
+
+	Messages  []Message // send these, but only after the saves above are done
+	Committed []Entry   // apply these to the key-value data, in this order
 }
 
 // Node is one server's raft state. It is not safe for concurrent use.
@@ -62,8 +68,13 @@ type Node struct {
 	state HardState
 	log   *raftLog
 
+	applied uint64 // highest index already handed over in Output.Committed
+
 	votes map[NodeID]bool // who voted for this node in the current term
-	msgs  []Message       // messages waiting to go out in the next Output
+
+	// Work waiting to go out in the next Output.
+	msgs       []Message
+	newEntries []Entry
 
 	elapsed int // ticks since the timer was reset, or since a leader's last heartbeat
 	timeout int // ticks to wait before starting an election
@@ -156,8 +167,9 @@ func (n *Node) handleVoteResponse(m Message) {
 	}
 }
 
-// handleAppendRequest accepts the sender as leader of the current term. An old
-// leader is refused, and learns the newer term from the reply.
+// handleAppendRequest stores entries from the leader of the current term. They
+// are refused if our log does not match the leader's just before them. An old
+// leader is refused too, and learns the newer term from the reply.
 func (n *Node) handleAppendRequest(m Message) {
 	if m.Term < n.state.Term {
 		n.send(Message{Type: AppendResponse, To: m.From, Reject: true})
@@ -168,6 +180,18 @@ func (n *Node) handleAppendRequest(m Message) {
 	}
 	n.role = Follower
 	n.resetTimer()
+
+	if term, ok := n.log.term(m.LogIndex); !ok || term != m.LogTerm {
+		// Index 0 always matches, so LogIndex is at least 1 here.
+		next := min(m.LogIndex-1, n.log.lastIndex())
+		n.send(Message{Type: AppendResponse, To: m.From, Reject: true, LogIndex: next})
+		return
+	}
+	n.newEntries = append(n.newEntries, n.log.merge(m.Entries)...)
+	matched := m.LogIndex + uint64(len(m.Entries))
+	// Entries after matched may still differ from the leader's, so stop there.
+	n.log.commitTo(min(m.Commit, matched))
+	n.send(Message{Type: AppendResponse, To: m.From, LogIndex: matched})
 }
 
 // sendHeartbeats tells every other node that this leader is alive.
@@ -222,13 +246,17 @@ func (n *Node) resetTimer() {
 	n.timeout = n.cfg.ElectionTicks + n.cfg.Rand.IntN(n.cfg.ElectionTicks)
 }
 
-// output reports what changed since before, and hands over queued messages.
+// output reports what changed since before, and hands over the waiting work.
 func (n *Node) output(before HardState) Output {
-	out := Output{Messages: n.msgs}
-	n.msgs = nil
+	out := Output{Entries: n.newEntries, Messages: n.msgs}
+	n.newEntries, n.msgs = nil, nil
 	if n.state != before {
 		state := n.state
 		out.HardState = &state
+	}
+	if count := n.log.committed - n.applied; count > 0 {
+		out.Committed = n.log.entriesFrom(n.applied + 1)[:count]
+		n.applied = n.log.committed
 	}
 	return out
 }

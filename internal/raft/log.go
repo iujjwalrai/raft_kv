@@ -48,8 +48,9 @@ func (l *raftLog) add(entries ...Entry) {
 }
 
 // merge stores entries sent by the leader. Entries we already have are left
-// alone. At the first conflict, our entry and all after it are replaced.
-func (l *raftLog) merge(entries []Entry) {
+// alone. At the first conflict, our entry and all after it are replaced. It
+// returns the entries that were newly stored.
+func (l *raftLog) merge(entries []Entry) []Entry {
 	for i, e := range entries {
 		if t, ok := l.term(e.Index); ok && t == e.Term {
 			continue
@@ -58,8 +59,9 @@ func (l *raftLog) merge(entries []Entry) {
 			l.removeFrom(e.Index)
 		}
 		l.add(entries[i:]...)
-		return
+		return entries[i:]
 	}
+	return nil
 }
 
 // removeFrom deletes the entry at index i and everything after it.
