@@ -22,6 +22,11 @@ func (l *raftLog) lastIndex() uint64 {
 	return l.entries[len(l.entries)-1].Index
 }
 
+// lastTerm returns the term of the newest entry, or 0 if the log is empty.
+func (l *raftLog) lastTerm() uint64 {
+	return l.entries[len(l.entries)-1].Term
+}
+
 // term returns the term of the entry at index i. ok is false if the log does
 // not have that index.
 func (l *raftLog) term(i uint64) (term uint64, ok bool) {

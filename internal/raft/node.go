@@ -52,6 +52,7 @@ func (c Config) validate() error {
 // Output is the work the caller must do after a Tick or Step.
 type Output struct {
 	HardState *HardState // save this to disk; nil if nothing changed
+	Messages  []Message  // send these, but only after HardState is saved
 }
 
 // Node is one server's raft state. It is not safe for concurrent use.
@@ -59,6 +60,10 @@ type Node struct {
 	cfg   Config
 	role  Role
 	state HardState
+	log   *raftLog
+
+	votes map[NodeID]bool // who voted for this node in the current term
+	msgs  []Message       // messages waiting to go out in the next Output
 
 	elapsed int // ticks since the election timer was last reset
 	timeout int // ticks to wait before starting an election
@@ -70,7 +75,7 @@ func NewNode(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	cfg.Peers = slices.Clone(cfg.Peers)
-	n := &Node{cfg: cfg}
+	n := &Node{cfg: cfg, log: newLog()}
 	n.resetTimer()
 	return n, nil
 }
@@ -81,7 +86,7 @@ func (n *Node) Tick() Output {
 	if n.role != Leader {
 		n.elapsed++
 		if n.elapsed >= n.timeout {
-			n.becomeCandidate()
+			n.startElection()
 		}
 	}
 	return n.output(before)
@@ -93,7 +98,63 @@ func (n *Node) Step(m Message) Output {
 	if m.Term > n.state.Term {
 		n.becomeFollower(m.Term)
 	}
+	switch m.Type {
+	case VoteRequest:
+		n.handleVoteRequest(m)
+	case VoteResponse:
+		n.handleVoteResponse(m)
+	}
 	return n.output(before)
+}
+
+// startElection asks every other node for its vote.
+func (n *Node) startElection() {
+	n.becomeCandidate()
+	if n.hasMajority() { // a cluster of one needs no other votes
+		n.becomeLeader()
+		return
+	}
+	n.sendToOthers(Message{
+		Type:     VoteRequest,
+		LogIndex: n.log.lastIndex(),
+		LogTerm:  n.log.lastTerm(),
+	})
+}
+
+// handleVoteRequest votes yes only if the request is from the current term,
+// this node has not voted for someone else, and the candidate's log is not
+// behind ours.
+func (n *Node) handleVoteRequest(m Message) {
+	free := n.state.VotedFor == None || n.state.VotedFor == m.From
+	granted := m.Term == n.state.Term && free && n.isUpToDate(m.LogIndex, m.LogTerm)
+	if granted {
+		n.state.VotedFor = m.From
+		n.resetTimer()
+	}
+	n.send(Message{Type: VoteResponse, To: m.From, Reject: !granted})
+}
+
+// isUpToDate reports whether a log ending at this entry is at least as new as
+// ours. The later term wins; if the terms are equal, the longer log wins.
+func (n *Node) isUpToDate(index, term uint64) bool {
+	if term != n.log.lastTerm() {
+		return term > n.log.lastTerm()
+	}
+	return index >= n.log.lastIndex()
+}
+
+func (n *Node) handleVoteResponse(m Message) {
+	if n.role != Candidate || m.Term != n.state.Term || m.Reject {
+		return
+	}
+	n.votes[m.From] = true
+	if n.hasMajority() {
+		n.becomeLeader()
+	}
+}
+
+func (n *Node) hasMajority() bool {
+	return len(n.votes) > len(n.cfg.Peers)/2
 }
 
 // becomeFollower moves to a newer term, in which this node has not voted. It
@@ -107,7 +168,28 @@ func (n *Node) becomeFollower(term uint64) {
 func (n *Node) becomeCandidate() {
 	n.role = Candidate
 	n.state = HardState{Term: n.state.Term + 1, VotedFor: n.cfg.ID}
+	n.votes = map[NodeID]bool{n.cfg.ID: true}
 	n.resetTimer()
+}
+
+func (n *Node) becomeLeader() {
+	n.role = Leader
+}
+
+// send queues a message, filling in the sender and its term.
+func (n *Node) send(m Message) {
+	m.From = n.cfg.ID
+	m.Term = n.state.Term
+	n.msgs = append(n.msgs, m)
+}
+
+func (n *Node) sendToOthers(m Message) {
+	for _, id := range n.cfg.Peers {
+		if id != n.cfg.ID {
+			m.To = id
+			n.send(m)
+		}
+	}
 }
 
 func (n *Node) resetTimer() {
@@ -115,11 +197,13 @@ func (n *Node) resetTimer() {
 	n.timeout = n.cfg.ElectionTicks + n.cfg.Rand.IntN(n.cfg.ElectionTicks)
 }
 
-// output reports what changed since before.
+// output reports what changed since before, and hands over queued messages.
 func (n *Node) output(before HardState) Output {
-	if n.state == before {
-		return Output{}
+	out := Output{Messages: n.msgs}
+	n.msgs = nil
+	if n.state != before {
+		state := n.state
+		out.HardState = &state
 	}
-	state := n.state
-	return Output{HardState: &state}
+	return out
 }
