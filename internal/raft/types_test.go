@@ -11,6 +11,7 @@ func TestMessageTypeString(t *testing.T) {
 		{VoteResponse, "VoteResponse"},
 		{AppendRequest, "AppendRequest"},
 		{AppendResponse, "AppendResponse"},
+		{Forward, "Forward"},
 		{0, "MessageType(0)"},
 		{99, "MessageType(99)"},
 	}

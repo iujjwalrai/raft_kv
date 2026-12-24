@@ -7,6 +7,9 @@ import (
 	"slices"
 )
 
+// ErrNoLeader means the node knows no leader now, so the client should try again.
+var ErrNoLeader = errors.New("raft: no known leader")
+
 // Role is what a node is doing in its current term.
 type Role uint8
 
@@ -63,10 +66,11 @@ type Output struct {
 
 // Node is one server's raft state. It is not safe for concurrent use.
 type Node struct {
-	cfg   Config
-	role  Role
-	state HardState
-	log   *raftLog
+	cfg    Config
+	role   Role
+	leader NodeID // leader of the current term, or None if not known
+	state  HardState
+	log    *raftLog
 
 	applied uint64 // highest index already handed over in Output.Committed
 
@@ -123,8 +127,38 @@ func (n *Node) Step(m Message) Output {
 		n.handleAppendRequest(m)
 	case AppendResponse:
 		n.handleAppendResponse(m)
+	case Forward:
+		n.handleForward(m)
 	}
 	return n.output(before)
+}
+
+// Propose asks the cluster to run a command. A follower forwards it to the
+// leader. No error does not mean success: the command is safe only when it
+// comes back in Output.Committed. Data must not be empty.
+func (n *Node) Propose(data []byte) (Output, error) {
+	if n.leader == None {
+		return Output{}, ErrNoLeader
+	}
+	if n.role == Leader {
+		n.addEntry(data)
+		n.sendAppends()
+	} else {
+		n.send(Message{Type: Forward, To: n.leader, Entries: []Entry{{Data: data}}})
+	}
+	return n.output(n.state), nil
+}
+
+// handleForward adds commands sent by a follower. A node that is no longer
+// leader drops them, and the client has to try again.
+func (n *Node) handleForward(m Message) {
+	if n.role != Leader {
+		return
+	}
+	for _, e := range m.Entries {
+		n.addEntry(e.Data)
+	}
+	n.sendAppends()
 }
 
 // startElection asks every other node for its vote.
@@ -185,6 +219,7 @@ func (n *Node) handleAppendRequest(m Message) {
 		return // a term has only one leader, so this cannot be a real request
 	}
 	n.role = Follower
+	n.leader = m.From
 	n.resetTimer()
 
 	if term, ok := n.log.term(m.LogIndex); !ok || term != m.LogTerm {
@@ -279,12 +314,14 @@ func (n *Node) hasMajority() bool {
 // leaves the timer alone, as a higher term does not prove there is a leader.
 func (n *Node) becomeFollower(term uint64) {
 	n.role = Follower
+	n.leader = None
 	n.state = HardState{Term: term, VotedFor: None}
 }
 
 // becomeCandidate starts a new term and votes for this node.
 func (n *Node) becomeCandidate() {
 	n.role = Candidate
+	n.leader = None
 	n.state = HardState{Term: n.state.Term + 1, VotedFor: n.cfg.ID}
 	n.votes = map[NodeID]bool{n.cfg.ID: true}
 	n.resetTimer()
@@ -295,6 +332,7 @@ func (n *Node) becomeCandidate() {
 // other nodes from starting elections.
 func (n *Node) becomeLeader() {
 	n.role = Leader
+	n.leader = n.cfg.ID
 	n.next = map[NodeID]uint64{}
 	n.match = map[NodeID]uint64{}
 	for _, id := range n.cfg.Peers {
