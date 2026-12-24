@@ -72,6 +72,10 @@ type Node struct {
 
 	votes map[NodeID]bool // who voted for this node in the current term
 
+	// Used only by a leader, for each node in the cluster.
+	next  map[NodeID]uint64 // index of the next entry to send to it
+	match map[NodeID]uint64 // highest index known to be stored on it
+
 	// Work waiting to go out in the next Output.
 	msgs       []Message
 	newEntries []Entry
@@ -97,7 +101,7 @@ func (n *Node) Tick() Output {
 	n.elapsed++
 	switch {
 	case n.role == Leader && n.elapsed >= n.cfg.HeartbeatTicks:
-		n.sendHeartbeats()
+		n.sendAppends()
 	case n.role != Leader && n.elapsed >= n.timeout:
 		n.startElection()
 	}
@@ -117,6 +121,8 @@ func (n *Node) Step(m Message) Output {
 		n.handleVoteResponse(m)
 	case AppendRequest:
 		n.handleAppendRequest(m)
+	case AppendResponse:
+		n.handleAppendResponse(m)
 	}
 	return n.output(before)
 }
@@ -194,10 +200,75 @@ func (n *Node) handleAppendRequest(m Message) {
 	n.send(Message{Type: AppendResponse, To: m.From, LogIndex: matched})
 }
 
-// sendHeartbeats tells every other node that this leader is alive.
-func (n *Node) sendHeartbeats() {
+// handleAppendResponse records what a follower has stored. After a refusal it
+// tries again from the earlier index that the follower asked for.
+func (n *Node) handleAppendResponse(m Message) {
+	if n.role != Leader || m.Term != n.state.Term {
+		return
+	}
+	if m.Reject {
+		// Replies can arrive late, so never go back over stored entries, and
+		// ignore a refusal that asks for nothing earlier.
+		next := max(m.LogIndex, n.match[m.From]) + 1
+		if next < n.next[m.From] {
+			n.next[m.From] = next
+			n.sendAppend(m.From)
+		}
+		return
+	}
+	if m.LogIndex > n.match[m.From] {
+		n.match[m.From] = m.LogIndex
+		n.next[m.From] = m.LogIndex + 1
+		n.commitMajority()
+	}
+}
+
+// commitMajority commits the highest entry stored on a majority. That entry
+// must be from the leader's own term: an older one can still be replaced, even
+// when a majority has it. Entries before it are committed along with it.
+func (n *Node) commitMajority() {
+	var stored []uint64
+	for _, id := range n.cfg.Peers {
+		stored = append(stored, n.match[id])
+	}
+	slices.Sort(stored)
+	index := stored[(len(stored)-1)/2] // a majority has at least this much
+	if term, ok := n.log.term(index); ok && term == n.state.Term {
+		n.log.commitTo(index)
+	}
+}
+
+// addEntry puts a new command in the leader's own log.
+func (n *Node) addEntry(data []byte) {
+	e := Entry{Index: n.log.lastIndex() + 1, Term: n.state.Term, Data: data}
+	n.log.add(e)
+	n.newEntries = append(n.newEntries, e)
+	n.match[n.cfg.ID] = e.Index
+	n.commitMajority() // a cluster of one commits at once
+}
+
+// sendAppends sends every other node the entries it is missing. With nothing
+// to send, the message still works as a heartbeat.
+func (n *Node) sendAppends() {
 	n.elapsed = 0
-	n.sendToOthers(Message{Type: AppendRequest})
+	for _, id := range n.cfg.Peers {
+		if id != n.cfg.ID {
+			n.sendAppend(id)
+		}
+	}
+}
+
+func (n *Node) sendAppend(to NodeID) {
+	before := n.next[to] - 1
+	term, _ := n.log.term(before)
+	n.send(Message{
+		Type:     AppendRequest,
+		To:       to,
+		LogIndex: before,
+		LogTerm:  term,
+		Entries:  n.log.entriesFrom(before + 1),
+		Commit:   n.log.committed,
+	})
 }
 
 func (n *Node) hasMajority() bool {
@@ -219,10 +290,18 @@ func (n *Node) becomeCandidate() {
 	n.resetTimer()
 }
 
-// becomeLeader sends heartbeats at once, so that others stop their elections.
+// becomeLeader adds an entry with no data, because entries from older terms can
+// only be committed along with one from this term. Sending it at once also stops
+// other nodes from starting elections.
 func (n *Node) becomeLeader() {
 	n.role = Leader
-	n.sendHeartbeats()
+	n.next = map[NodeID]uint64{}
+	n.match = map[NodeID]uint64{}
+	for _, id := range n.cfg.Peers {
+		n.next[id] = n.log.lastIndex() + 1
+	}
+	n.addEntry(nil)
+	n.sendAppends()
 }
 
 // send queues a message, filling in the sender and its term.

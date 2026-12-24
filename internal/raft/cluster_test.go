@@ -9,11 +9,13 @@ import (
 type cluster struct {
 	nodes  []*Node
 	cutOff map[NodeID]bool // nodes whose messages are lost in both directions
+
+	applied map[NodeID][]Entry // committed entries each node has handed over
 }
 
 func newCluster(t *testing.T, seed uint64) *cluster {
 	t.Helper()
-	c := &cluster{cutOff: map[NodeID]bool{}}
+	c := &cluster{cutOff: map[NodeID]bool{}, applied: map[NodeID][]Entry{}}
 	for id := NodeID(1); id <= 3; id++ {
 		cfg := testConfig()
 		cfg.ID = id
@@ -30,14 +32,23 @@ func newCluster(t *testing.T, seed uint64) *cluster {
 // tick moves every node by one tick and delivers all messages that follow.
 func (c *cluster) tick() {
 	for _, n := range c.nodes {
-		queue := n.Tick().Messages
-		for len(queue) > 0 {
-			m := queue[0]
-			queue = queue[1:]
-			if !c.cutOff[m.From] && !c.cutOff[m.To] {
-				queue = append(queue, c.nodes[m.To-1].Step(m).Messages...)
-			}
+		c.handle(n.cfg.ID, n.Tick())
+	}
+}
+
+// handle does the work in a node's output, and in the outputs that follow.
+func (c *cluster) handle(id NodeID, out Output) {
+	c.applied[id] = append(c.applied[id], out.Committed...)
+	queue := out.Messages
+	for len(queue) > 0 {
+		m := queue[0]
+		queue = queue[1:]
+		if c.cutOff[m.From] || c.cutOff[m.To] {
+			continue
 		}
+		out := c.nodes[m.To-1].Step(m)
+		c.applied[m.To] = append(c.applied[m.To], out.Committed...)
+		queue = append(queue, out.Messages...)
 	}
 }
 
