@@ -7,6 +7,9 @@ import (
 	"slices"
 )
 
+// ErrNoLeader means the node knows no leader now, so the client should try again.
+var ErrNoLeader = errors.New("raft: no known leader")
+
 // Role is what a node is doing in its current term.
 type Role uint8
 
@@ -63,14 +66,19 @@ type Output struct {
 
 // Node is one server's raft state. It is not safe for concurrent use.
 type Node struct {
-	cfg   Config
-	role  Role
-	state HardState
-	log   *raftLog
+	cfg    Config
+	role   Role
+	leader NodeID // leader of the current term, or None if not known
+	state  HardState
+	log    *raftLog
 
 	applied uint64 // highest index already handed over in Output.Committed
 
 	votes map[NodeID]bool // who voted for this node in the current term
+
+	// Used only by a leader, for each node in the cluster.
+	next  map[NodeID]uint64 // index of the next entry to send to it
+	match map[NodeID]uint64 // highest index known to be stored on it
 
 	// Work waiting to go out in the next Output.
 	msgs       []Message
@@ -97,7 +105,7 @@ func (n *Node) Tick() Output {
 	n.elapsed++
 	switch {
 	case n.role == Leader && n.elapsed >= n.cfg.HeartbeatTicks:
-		n.sendHeartbeats()
+		n.sendAppends()
 	case n.role != Leader && n.elapsed >= n.timeout:
 		n.startElection()
 	}
@@ -117,8 +125,40 @@ func (n *Node) Step(m Message) Output {
 		n.handleVoteResponse(m)
 	case AppendRequest:
 		n.handleAppendRequest(m)
+	case AppendResponse:
+		n.handleAppendResponse(m)
+	case Forward:
+		n.handleForward(m)
 	}
 	return n.output(before)
+}
+
+// Propose asks the cluster to run a command. A follower forwards it to the
+// leader. No error does not mean success: the command is safe only when it
+// comes back in Output.Committed. Data must not be empty.
+func (n *Node) Propose(data []byte) (Output, error) {
+	if n.leader == None {
+		return Output{}, ErrNoLeader
+	}
+	if n.role == Leader {
+		n.addEntry(data)
+		n.sendAppends()
+	} else {
+		n.send(Message{Type: Forward, To: n.leader, Entries: []Entry{{Data: data}}})
+	}
+	return n.output(n.state), nil
+}
+
+// handleForward adds commands sent by a follower. A node that is no longer
+// leader drops them, and the client has to try again.
+func (n *Node) handleForward(m Message) {
+	if n.role != Leader {
+		return
+	}
+	for _, e := range m.Entries {
+		n.addEntry(e.Data)
+	}
+	n.sendAppends()
 }
 
 // startElection asks every other node for its vote.
@@ -179,6 +219,7 @@ func (n *Node) handleAppendRequest(m Message) {
 		return // a term has only one leader, so this cannot be a real request
 	}
 	n.role = Follower
+	n.leader = m.From
 	n.resetTimer()
 
 	if term, ok := n.log.term(m.LogIndex); !ok || term != m.LogTerm {
@@ -194,10 +235,75 @@ func (n *Node) handleAppendRequest(m Message) {
 	n.send(Message{Type: AppendResponse, To: m.From, LogIndex: matched})
 }
 
-// sendHeartbeats tells every other node that this leader is alive.
-func (n *Node) sendHeartbeats() {
+// handleAppendResponse records what a follower has stored. After a refusal it
+// tries again from the earlier index that the follower asked for.
+func (n *Node) handleAppendResponse(m Message) {
+	if n.role != Leader || m.Term != n.state.Term {
+		return
+	}
+	if m.Reject {
+		// Replies can arrive late, so never go back over stored entries, and
+		// ignore a refusal that asks for nothing earlier.
+		next := max(m.LogIndex, n.match[m.From]) + 1
+		if next < n.next[m.From] {
+			n.next[m.From] = next
+			n.sendAppend(m.From)
+		}
+		return
+	}
+	if m.LogIndex > n.match[m.From] {
+		n.match[m.From] = m.LogIndex
+		n.next[m.From] = m.LogIndex + 1
+		n.commitMajority()
+	}
+}
+
+// commitMajority commits the highest entry stored on a majority. That entry
+// must be from the leader's own term: an older one can still be replaced, even
+// when a majority has it. Entries before it are committed along with it.
+func (n *Node) commitMajority() {
+	var stored []uint64
+	for _, id := range n.cfg.Peers {
+		stored = append(stored, n.match[id])
+	}
+	slices.Sort(stored)
+	index := stored[(len(stored)-1)/2] // a majority has at least this much
+	if term, ok := n.log.term(index); ok && term == n.state.Term {
+		n.log.commitTo(index)
+	}
+}
+
+// addEntry puts a new command in the leader's own log.
+func (n *Node) addEntry(data []byte) {
+	e := Entry{Index: n.log.lastIndex() + 1, Term: n.state.Term, Data: data}
+	n.log.add(e)
+	n.newEntries = append(n.newEntries, e)
+	n.match[n.cfg.ID] = e.Index
+	n.commitMajority() // a cluster of one commits at once
+}
+
+// sendAppends sends every other node the entries it is missing. With nothing
+// to send, the message still works as a heartbeat.
+func (n *Node) sendAppends() {
 	n.elapsed = 0
-	n.sendToOthers(Message{Type: AppendRequest})
+	for _, id := range n.cfg.Peers {
+		if id != n.cfg.ID {
+			n.sendAppend(id)
+		}
+	}
+}
+
+func (n *Node) sendAppend(to NodeID) {
+	before := n.next[to] - 1
+	term, _ := n.log.term(before)
+	n.send(Message{
+		Type:     AppendRequest,
+		To:       to,
+		LogIndex: before,
+		LogTerm:  term,
+		Entries:  n.log.entriesFrom(before + 1),
+		Commit:   n.log.committed,
+	})
 }
 
 func (n *Node) hasMajority() bool {
@@ -208,21 +314,32 @@ func (n *Node) hasMajority() bool {
 // leaves the timer alone, as a higher term does not prove there is a leader.
 func (n *Node) becomeFollower(term uint64) {
 	n.role = Follower
+	n.leader = None
 	n.state = HardState{Term: term, VotedFor: None}
 }
 
 // becomeCandidate starts a new term and votes for this node.
 func (n *Node) becomeCandidate() {
 	n.role = Candidate
+	n.leader = None
 	n.state = HardState{Term: n.state.Term + 1, VotedFor: n.cfg.ID}
 	n.votes = map[NodeID]bool{n.cfg.ID: true}
 	n.resetTimer()
 }
 
-// becomeLeader sends heartbeats at once, so that others stop their elections.
+// becomeLeader adds an entry with no data, because entries from older terms can
+// only be committed along with one from this term. Sending it at once also stops
+// other nodes from starting elections.
 func (n *Node) becomeLeader() {
 	n.role = Leader
-	n.sendHeartbeats()
+	n.leader = n.cfg.ID
+	n.next = map[NodeID]uint64{}
+	n.match = map[NodeID]uint64{}
+	for _, id := range n.cfg.Peers {
+		n.next[id] = n.log.lastIndex() + 1
+	}
+	n.addEntry(nil)
+	n.sendAppends()
 }
 
 // send queues a message, filling in the sender and its term.

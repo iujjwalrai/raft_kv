@@ -31,6 +31,7 @@ const (
 	VoteResponse
 	AppendRequest
 	AppendResponse
+	Forward
 )
 
 // String makes a MessageType readable in logs and simulator traces.
@@ -44,6 +45,8 @@ func (t MessageType) String() string {
 		return "AppendRequest"
 	case AppendResponse:
 		return "AppendResponse"
+	case Forward:
+		return "Forward"
 	default:
 		return fmt.Sprintf("MessageType(%d)", uint8(t))
 	}
@@ -65,7 +68,9 @@ type Message struct {
 	LogIndex uint64
 	LogTerm  uint64
 
-	Entries []Entry // AppendRequest: entries to store; empty for a heartbeat
-	Commit  uint64  // AppendRequest: the leader's commit index
-	Reject  bool    // responses: the request was refused
+	// Entries are what an AppendRequest asks to store; empty for a heartbeat.
+	// In a Forward they are a client's commands, with only Data set.
+	Entries []Entry
+	Commit  uint64 // AppendRequest: the leader's commit index
+	Reject  bool   // responses: the request was refused
 }

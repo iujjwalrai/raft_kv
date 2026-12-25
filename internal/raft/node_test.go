@@ -80,7 +80,7 @@ func TestCandidateTriesAgainInNewTerm(t *testing.T) {
 
 func TestLeaderDoesNotStartElection(t *testing.T) {
 	n := newTestNode(t)
-	n.role = Leader
+	n.becomeLeader()
 	for range 100 {
 		n.Tick()
 	}
